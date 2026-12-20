@@ -1,6 +1,5 @@
 use std::{
-    cmp::{Reverse, min},
-    collections::BinaryHeap,
+    cmp::{Reverse, min}, collections::BinaryHeap,
 };
 
 use rand::{RngExt, SeedableRng};
@@ -56,7 +55,7 @@ impl<S: SelectNeighbours<V>, V: VectorStore> HnswIndex<S, V> {
                 actual: q.len(),
             });
         }
-        let id = self.store.insert(q);
+        let id = self.store.push(q);
 
         let l = {
             let u = 1.0 - self.rng.random::<f64>();
@@ -158,8 +157,33 @@ impl<S: SelectNeighbours<V>, V: VectorStore> HnswIndex<S, V> {
         }
     }
 
-    fn k_nn_search(&self, q: &[f32], k: usize, ef: usize ) {
-        todo!() // we'll need to deal with the fact that searchlayer only accepts pointId's
+    fn k_nn_search(&mut self, q: Vec<f32>, k: usize, ef: usize) -> Result<Vec<(Dist, PointId)>, HnswError> {
+        if q.len() != self.store.dim() {
+            return Err(HnswError::DimensionMismatch {
+                expected: self.store.dim(),
+                actual: q.len(),
+            });
+        }
+        let Some((e, h)) = self.entry_point else {
+            return Ok(Vec::new());
+        };
+
+        let id = self.store.push(q);
+
+        let mut ep = vec![e];
+        for lc in (1..=h).rev() {
+            self.search_layer(id, &ep, 1, lc);
+            let &(_, nearest) = self.results.peek().expect("expected layer to return vector");
+            ep[0] = nearest;
+        }
+        self.search_layer(id, &ep, ef.max(k), 0);
+
+        let mut nearest = self.results.as_slice().to_vec();
+        nearest.sort_unstable();
+        nearest.truncate(k);
+
+        self.store.pop();
+        Ok(nearest)
     }
 }
 
@@ -220,7 +244,7 @@ trait SelectNeighbours<V: VectorStore> {
     fn select(
         &self,
         q: PointId,
-        candidates: &[(Dist, PointId)],
+        candidates: &[(Dist, PointId)], // Distance is the 
         m: usize,
         store: &V,
         layer: &[Vec<(Dist, PointId)>],
@@ -246,10 +270,72 @@ impl<V: VectorStore> SelectNeighbours<V> for SelectNeighboursSimple {
     }
 }
 
+struct SelectNeighboursHeuristic {
+    extend_candidates: bool,
+    keep_pruned_connections: bool,
+}
+
+impl<V: VectorStore> SelectNeighbours<V> for SelectNeighboursHeuristic {
+    fn select(
+        &self,
+        q: PointId,
+        candidates: &[(Dist, PointId)],
+        m: usize,
+        store: &V,
+        layer: &[Vec<(Dist, PointId)>],
+    ) -> Vec<(Dist, PointId)> {
+        
+        let w = if self.extend_candidates {
+            let mut extended : Vec<usize> = Vec::with_capacity(candidates.len() * m);
+            for &(_, c) in candidates {
+                for &(_, ea) in &layer[c] {
+                    if ea != q {
+                        extended.push(ea);
+                    }
+                }
+            }
+            extended.sort_unstable();
+            extended.dedup();
+            let mut w : Vec<(Dist, PointId)> = Vec::with_capacity(extended.len() + candidates.len());
+            w.extend(extended.iter().map(|&p| (store.dist(p, q), p)));
+            w.extend(candidates.iter());
+            w.sort_unstable();
+            w.dedup();
+            w
+        } else {
+            let mut w = candidates.to_vec();
+            w.sort_unstable();
+            w
+        };
+
+        let mut r: Vec<(Dist, PointId)> = Vec::with_capacity(m);
+        let mut wd: Vec<(Dist, PointId)> = Vec::new();
+
+        for (d, p) in w {
+            if r.len() >= m {
+                break;
+            }
+            if r.iter().all(|&(_, rp)| d < store.dist(p, rp)) {
+                r.push((d, p));
+            } else if self.keep_pruned_connections {
+                wd.push((d, p));
+            }
+        }
+
+        if self.keep_pruned_connections {
+            let room = m.saturating_sub(r.len());
+            r.extend(wd.into_iter().take(room));
+        }
+        r
+    }
+}
+
 trait VectorStore {
     fn dim(&self) -> usize;
     fn len(&self) -> usize;
-    fn insert(&mut self, v: Vec<f32>) -> PointId;
+    fn push(&mut self, v: Vec<f32>) -> PointId;
+    fn pop(&mut self) -> Option<Vec<f32>>;
+    fn get(&self, i: PointId) -> Option<&Vec<f32>>;
     fn dist(&self, a: PointId, b: PointId) -> Dist;
 }
 
@@ -283,10 +369,18 @@ impl<M: Metric> VectorStore for InMemoryStore<M> {
         self.vectors.len()
     }
 
-    fn insert(&mut self, v: Vec<f32>) -> PointId {
+    fn push(&mut self, v: Vec<f32>) -> PointId {
         let id = self.vectors.len();
         self.vectors.push(v);
         id
+    }
+
+    fn pop(&mut self) -> Option<Vec<f32>> {
+        self.vectors.pop()
+    }
+
+    fn get(&self, id: PointId) -> Option<&Vec<f32>> {
+        self.vectors.get(id)
     }
 
     fn dist(&self, a: PointId, b: PointId) -> Dist {
