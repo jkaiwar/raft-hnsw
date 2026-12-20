@@ -3,7 +3,7 @@ use std::{
     collections::BinaryHeap,
 };
 
-use rand::RngExt;
+use rand::{RngExt, SeedableRng};
 
 type PointId = usize;
 
@@ -34,8 +34,19 @@ struct HnswParameters {
 }
 
 impl<S: SelectNeighbours<V>, V: VectorStore> HnswIndex<S, V> {
-    pub fn new() -> Self {
-        todo!()
+    pub fn new(params: HnswParameters, store: V, selector: S, seed: u64) -> Self {
+        assert_eq!(store.len(), 0, "a new index requires an empty vector store");
+        Self {
+            params,
+            store,
+            layers: Vec::new(),
+            selector,
+            entry_point: None,
+            visited_list: VisitedList::new(),
+            candidates: BinaryHeap::new(),
+            results: BinaryHeap::new(),
+            rng: rand::rngs::StdRng::seed_from_u64(seed),
+        }
     }
 
     pub fn insert(&mut self, q: Vec<f32>) -> Result<(), HnswError> {
