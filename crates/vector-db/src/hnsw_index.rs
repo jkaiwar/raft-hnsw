@@ -4,10 +4,9 @@ use std::{
 
 use rand::{RngExt, SeedableRng};
 
-type PointId = usize;
+use crate::metric::{Dist, Metric};
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-struct Dist(f32);
+type PointId = usize;
 
 struct HnswIndex<S: SelectNeighbours<V>, V: VectorStore> {
     params: HnswParameters,
@@ -222,24 +221,6 @@ impl VisitedList {
     }
 }
 
-impl Dist {
-    fn new(d: f32) -> Self {
-        if d.is_nan() {
-            panic!("tried to build a NaN distance")
-        } else {
-            Self(d)
-        }
-    }
-}
-
-impl Eq for Dist {}
-
-impl Ord for Dist {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.partial_cmp(other).unwrap()
-    }
-}
-
 trait SelectNeighbours<V: VectorStore> {
     fn select(
         &self,
@@ -337,10 +318,6 @@ trait VectorStore {
     fn pop(&mut self) -> Option<Vec<f32>>;
     fn get(&self, i: PointId) -> Option<&Vec<f32>>;
     fn dist(&self, a: PointId, b: PointId) -> Dist;
-}
-
-trait Metric {
-    fn dist(&self, _: &[f32], _: &[f32]) -> Dist;
 }
 
 /// Keeps every vector in memory; a vector's id is its position in `vectors`.
