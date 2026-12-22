@@ -54,22 +54,28 @@ pub mod l2 {
             assert_eq!(a.len(), b.len(), "vectors must have equal dimensions");
 
             #[cfg(all(target_arch = "x86_64", target_feature = "avx"))]
-            let sum = unsafe { avx::squared_differences(a, b) };
+            {
+                let sum = unsafe { avx::squared_differences(a, b) };
+                return Dist::new(sum.sqrt());
+            }
 
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            let sum = unsafe { neon::squared_differences(a, b) };
+            {
+                let sum = unsafe { neon::squared_differences(a, b) };
+                return Dist::new(sum.sqrt());
+            }
 
             #[cfg(not(any(
-                all(target_arch = "x86_64"),
-                all(target_arch = "aarch64"),
+                all(target_arch = "x86_64", target_feature = "avx"),
+                all(target_arch = "aarch64", target_feature = "neon"),
             )))]
-            let sum = squared_differences(a, b);
-
-            Dist::new(sum.sqrt())
+            {
+                Scalar.dist(a, b)
+            }
         }
     }
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx"))]
+    #[cfg(target_arch = "x86_64")]
     mod avx {
         use std::arch::x86_64::{
             _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps, _mm256_storeu_ps,
@@ -102,7 +108,7 @@ pub mod l2 {
         }
     }
 
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(target_arch = "aarch64")]
     mod neon {
         use std::arch::aarch64::{
             vaddq_f32, vaddvq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vsubq_f32,
