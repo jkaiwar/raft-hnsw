@@ -1,14 +1,37 @@
 use std::{
-    cmp::{Reverse, min}, collections::BinaryHeap,
+    cmp::{Reverse, min},
+    collections::BinaryHeap,
 };
 
 use rand::{RngExt, SeedableRng};
 
 use crate::metric::{Dist, Metric};
 
-type PointId = usize;
+/// Identifies a vector within an index.
+pub type PointId = usize;
 
-struct HnswIndex<S: SelectNeighbours<V>, V: VectorStore> {
+/// A hierarchical navigable small-world index for approximate nearest-neighbour search.
+///
+/// ```
+/// use vector_db::{Dist, HnswIndex, HnswParameters, InMemoryStore, SelectNeighboursSimple, l2};
+///
+/// let params = HnswParameters {
+///     ef_construction: 64,
+///     m: 16,
+///     m_max: 16,
+///     m_max0: 32,
+///     ml: 1.0 / 16_f64.ln(),
+/// };
+/// let store = InMemoryStore::new(2, l2::Scalar);
+/// let mut index = HnswIndex::new(params, store, SelectNeighboursSimple, 42);
+/// index.insert(vec![0.0, 0.0])?;
+/// index.insert(vec![3.0, 4.0])?;
+///
+/// let nearest = index.k_nn_search(vec![3.0, 4.0], 1, 16)?;
+/// assert_eq!(nearest, vec![(Dist::new(0.0), 1)]);
+/// # Ok::<(), vector_db::HnswError>(())
+/// ```
+pub struct HnswIndex<S: SelectNeighbours<V>, V: VectorStore> {
     params: HnswParameters,
 
     store: V,
@@ -23,17 +46,31 @@ struct HnswIndex<S: SelectNeighbours<V>, V: VectorStore> {
     rng: rand::rngs::StdRng,
 }
 
-struct HnswParameters {
-    ef_construction: usize,
-    m: usize,
-    m_max: usize,
-    m_max0: usize,
-    ml: f64,
+/// Controls graph construction and the distribution of insertion levels.
+pub struct HnswParameters {
+    /// Candidate pool size during construction.
+    pub ef_construction: usize,
+    /// Target number of neighbours selected for each new point per layer.
+    pub m: usize,
+    /// Maximum number of neighbours used when pruning upper-layer connections.
+    pub m_max: usize,
+    /// Maximum number of neighbours used when pruning base-layer connections.
+    pub m_max0: usize,
+    /// Level sampling multiplier, typically `1.0 / ln(m)` for `m > 1`.
+    pub ml: f64,
 }
 
 impl<S: SelectNeighbours<V>, V: VectorStore> HnswIndex<S, V> {
+    /// Creates an empty index with a seed for level sampling.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store is nonempty.
     pub fn new(params: HnswParameters, store: V, selector: S, seed: u64) -> Self {
-        assert_eq!(store.len(), 0, "a new index requires an empty vector store");
+        assert!(
+            store.is_empty(),
+            "a new index requires an empty vector store"
+        );
         Self {
             params,
             store,
@@ -47,6 +84,7 @@ impl<S: SelectNeighbours<V>, V: VectorStore> HnswIndex<S, V> {
         }
     }
 
+    /// Inserts a vector with the dimension configured by the store.
     pub fn insert(&mut self, q: Vec<f32>) -> Result<(), HnswError> {
         if q.len() != self.store.dim() {
             return Err(HnswError::DimensionMismatch {
@@ -97,7 +135,6 @@ impl<S: SelectNeighbours<V>, V: VectorStore> HnswIndex<S, V> {
                     _ => self.params.m_max,
                 };
                 for &(_, e) in &neighbours {
-                    
                     if self.layers[lc][e].len() > m_max {
                         self.layers[lc][e] = self.selector.select(
                             e,
@@ -156,7 +193,15 @@ impl<S: SelectNeighbours<V>, V: VectorStore> HnswIndex<S, V> {
         }
     }
 
-    fn k_nn_search(&mut self, q: Vec<f32>, k: usize, ef: usize) -> Result<Vec<(Dist, PointId)>, HnswError> {
+    /// Returns up to `k` neighbours as `(distance, point_id)` pairs in ascending distance order.
+    ///
+    /// The base-layer search uses a candidate pool of at least `k`, even if `ef` is smaller.
+    pub fn k_nn_search(
+        &mut self,
+        q: Vec<f32>,
+        k: usize,
+        ef: usize,
+    ) -> Result<Vec<(Dist, PointId)>, HnswError> {
         if q.len() != self.store.dim() {
             return Err(HnswError::DimensionMismatch {
                 expected: self.store.dim(),
@@ -172,7 +217,10 @@ impl<S: SelectNeighbours<V>, V: VectorStore> HnswIndex<S, V> {
         let mut ep = vec![e];
         for lc in (1..=h).rev() {
             self.search_layer(id, &ep, 1, lc);
-            let &(_, nearest) = self.results.peek().expect("expected layer to return vector");
+            let &(_, nearest) = self
+                .results
+                .peek()
+                .expect("expected layer to return vector");
             ep[0] = nearest;
         }
         self.search_layer(id, &ep, ef.max(k), 0);
@@ -221,18 +269,22 @@ impl VisitedList {
     }
 }
 
-trait SelectNeighbours<V: VectorStore> {
+/// Chooses which connections to keep when building or pruning the graph.
+pub trait SelectNeighbours<V: VectorStore> {
+    /// Selects up to `m` neighbours of `q` from the candidates and their connections in `layer`.
+    /// The selected point IDs must belong to that layer and differ from `q`.
     fn select(
         &self,
         q: PointId,
-        candidates: &[(Dist, PointId)], // Distance is the 
+        candidates: &[(Dist, PointId)],
         m: usize,
         store: &V,
         layer: &[Vec<(Dist, PointId)>],
     ) -> Vec<(Dist, PointId)>;
 }
 
-struct SelectNeighboursSimple;
+/// Selects the closest candidates by distance.
+pub struct SelectNeighboursSimple;
 impl<V: VectorStore> SelectNeighbours<V> for SelectNeighboursSimple {
     fn select(
         &self,
@@ -251,9 +303,12 @@ impl<V: VectorStore> SelectNeighbours<V> for SelectNeighboursSimple {
     }
 }
 
-struct SelectNeighboursHeuristic {
-    extend_candidates: bool,
-    keep_pruned_connections: bool,
+/// Favours neighbours that are closer to the query than to any already-selected neighbour.
+pub struct SelectNeighboursHeuristic {
+    /// Also consider neighbours of the supplied candidates.
+    pub extend_candidates: bool,
+    /// Fill remaining slots with candidates rejected by the heuristic.
+    pub keep_pruned_connections: bool,
 }
 
 impl<V: VectorStore> SelectNeighbours<V> for SelectNeighboursHeuristic {
@@ -265,9 +320,8 @@ impl<V: VectorStore> SelectNeighbours<V> for SelectNeighboursHeuristic {
         store: &V,
         layer: &[Vec<(Dist, PointId)>],
     ) -> Vec<(Dist, PointId)> {
-        
         let w = if self.extend_candidates {
-            let mut extended : Vec<usize> = Vec::with_capacity(candidates.len() * m);
+            let mut extended: Vec<usize> = Vec::with_capacity(candidates.len() * m);
             for &(_, c) in candidates {
                 for &(_, ea) in &layer[c] {
                     if ea != q {
@@ -277,7 +331,7 @@ impl<V: VectorStore> SelectNeighbours<V> for SelectNeighboursHeuristic {
             }
             extended.sort_unstable();
             extended.dedup();
-            let mut w : Vec<(Dist, PointId)> = Vec::with_capacity(extended.len() + candidates.len());
+            let mut w: Vec<(Dist, PointId)> = Vec::with_capacity(extended.len() + candidates.len());
             w.extend(extended.iter().map(|&p| (store.dist(p, q), p)));
             w.extend(candidates.iter());
             w.sort_unstable();
@@ -311,23 +365,31 @@ impl<V: VectorStore> SelectNeighbours<V> for SelectNeighboursHeuristic {
     }
 }
 
-trait VectorStore {
+/// Stores fixed-dimensional vectors and computes distances between them.
+///
+/// IDs must be zero-based positions. Each push returns the previous length and each
+/// pop removes the last vector. Search relies on this behaviour for temporary queries.
+pub trait VectorStore {
     fn dim(&self) -> usize;
     fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     fn push(&mut self, v: Vec<f32>) -> PointId;
     fn pop(&mut self) -> Option<Vec<f32>>;
     fn get(&self, i: PointId) -> Option<&Vec<f32>>;
     fn dist(&self, a: PointId, b: PointId) -> Dist;
 }
 
-/// Keeps every vector in memory; a vector's id is its position in `vectors`.
-struct InMemoryStore<M: Metric> {
+/// Keeps every vector in memory and uses its position as its ID.
+pub struct InMemoryStore<M: Metric> {
     dim: usize,
     vectors: Vec<Vec<f32>>,
     metric: M,
 }
 
 impl<M: Metric> InMemoryStore<M> {
+    /// Creates an empty store for vectors of dimension `dim`.
     pub fn new(dim: usize, metric: M) -> Self {
         Self {
             dim,
